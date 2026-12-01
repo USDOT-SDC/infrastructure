@@ -376,6 +376,10 @@ class EC2Manager:
         """
         Retrieves the states of stopped instances.
 
+        Instances tagged AutoStart=false are excluded from the result, so they are
+        treated as invisible to both the cron-based auto-starts table and the
+        maintenance-window mass-start, regardless of any instance_auto_starts entry.
+
         Returns:
             dict[str, str] | str: A dictionary mapping instance IDs to their states, or an error message.
         """
@@ -388,6 +392,9 @@ class EC2Manager:
             instance_states = {}
             for reservation in response["Reservations"]:
                 for instance in reservation["Instances"]:
+                    tags = {tag["Key"]: tag["Value"] for tag in instance.get("Tags", [])}
+                    if tags.get("AutoStart", "").lower() == "false":
+                        continue
                     instance_id = instance["InstanceId"]
                     state = instance["State"]["Name"]
                     instance_states[instance_id] = state
@@ -398,6 +405,30 @@ class EC2Manager:
             return f"Credentials error: {e}"
         except Exception as e:
             return f"Error getting instance states: {e}"
+
+    def get_excluded_instance_ids(self, tag_key: str = "AutoStart", tag_value: str = "false") -> set[str]:
+        """
+        Retrieves the IDs of instances tagged to opt out of auto-start entirely.
+
+        Used only to produce accurate logging for instances that are skipped by
+        get_stopped_instances() filtering them out; it is not itself the source of
+        the exclusion behavior.
+
+        Args:
+            tag_key (str, optional): The tag key to filter on. Defaults to "AutoStart".
+            tag_value (str, optional): The tag value that marks an instance as excluded. Defaults to "false".
+
+        Returns:
+            set[str]: Set of instance IDs tagged with tag_key=tag_value.
+        """
+        response = self.ec2.describe_instances(
+            Filters=[{"Name": f"tag:{tag_key}", "Values": [tag_value]}]
+        )
+        return {
+            instance["InstanceId"]
+            for reservation in response["Reservations"]
+            for instance in reservation["Instances"]
+        }
 
     def start_instances(self, instance_ids: list[str]) -> list[dict[str, str]] | str:
         """
@@ -534,16 +565,28 @@ class ProcessAutoStarts:
         """
         Processes start instances and attempts to start them if they are stopped.
 
+        Instances absent from stopped_instances because they are tagged
+        AutoStart=false are logged distinctly from those that are simply not
+        currently stopped (e.g. already running). The extra DescribeInstances
+        call needed for that distinction is only made when start_instances is
+        non-empty, since this method runs every invocation but start_instances
+        is only populated within a cron-matched window.
+
         Args:
             start_instances (list): List of instances that should be started.
             stopped_instances (dict): Dictionary of stopped instance IDs and their states.
         """
+        excluded_instance_ids: set[str] = set()
+        if start_instances:
+            excluded_instance_ids = self.ec2_manager.get_excluded_instance_ids()
         for instance_id in start_instances:
             if instance_id in stopped_instances:
                 self.log_attempt(instance_id)
                 starting_instances = self.ec2_manager.start_instances([instance_id])
                 self.exit_if_error(starting_instances)
                 self.log_starting_instances(starting_instances)
+            elif instance_id in excluded_instance_ids:
+                self.log_excluded_instance(instance_id)
             else:
                 self.log_non_stopped_instance(instance_id)
 
@@ -564,6 +607,15 @@ class ProcessAutoStarts:
             instance_id (str): The ID of the instance.
         """
         print(f"ProcessAutoStarts.go() # Schedule to start, but did not attempt: {instance_id} CurrentState:other-than-stopped")
+
+    def log_excluded_instance(self, instance_id: str) -> None:
+        """
+        Logs an instance that is scheduled to start but is tagged AutoStart=false.
+
+        Args:
+            instance_id (str): The ID of the instance.
+        """
+        print(f"ProcessAutoStarts.go() # Schedule to start, but did not attempt: {instance_id} tagged AutoStart=false")
 
     def log_starting_instances(self, starting_instances: list) -> None:
         """
@@ -707,6 +759,10 @@ class ProcessMaintenanceWindows:
     def start_instances_in_window(self, stopped_instances: dict) -> None:
         """
         Attempts to start instances within an active maintenance window.
+
+        stopped_instances is expected to come from EC2Manager.get_stopped_instances(),
+        which already excludes instances tagged AutoStart=false, so no further
+        filtering is needed here.
 
         Args:
             stopped_instances (dict): Dictionary of stopped instance IDs and their states.
